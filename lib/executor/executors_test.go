@@ -358,6 +358,30 @@ var configMapTestCases = []configMapTestCase{
 	{`{"carrival": {"executor": "constant-arrival-rate", "rate": 10, "duration": "10m", "preAllocatedVUs": 20, "maxVUs": 15}}`, exp{validationError: true}},
 	{`{"carrival": {"executor": "constant-arrival-rate", "rate": 10, "duration": "0s", "preAllocatedVUs": 20, "maxVUs": 25}}`, exp{validationError: true}},
 	{`{"carrival": {"executor": "constant-arrival-rate", "rate": 10, "duration": "10m", "preAllocatedVUs": -2, "maxVUs": 25}}`, exp{validationError: true}},
+	// constant-arrival-rate with arrivalMode
+	{
+		`{"carrival": {"executor": "constant-arrival-rate", "rate": 30, "timeUnit": "1m", "duration": "10m", "preAllocatedVUs": 20, "maxVUs": 30, "arrivalMode": "poisson"}}`,
+		exp{custom: func(t *testing.T, cm lib.ScenarioConfigs) {
+			et, err := lib.NewExecutionTuple(nil, nil)
+			require.NoError(t, err)
+			cfg := cm["carrival"].(*ConstantArrivalRateConfig)
+			assert.Equal(t, "poisson", cfg.GetArrivalMode())
+			assert.Empty(t, cm["carrival"].Validate())
+			assert.Contains(t, cm["carrival"].GetDescription(et), "(poisson arrivals)")
+		}},
+	},
+	{
+		`{"carrival": {"executor": "constant-arrival-rate", "rate": 10, "duration": "10m", "preAllocatedVUs": 20, "maxVUs": 30, "arrivalMode": "constant"}}`,
+		exp{custom: func(t *testing.T, cm lib.ScenarioConfigs) {
+			cfg := cm["carrival"].(*ConstantArrivalRateConfig)
+			assert.Equal(t, "constant", cfg.GetArrivalMode())
+			assert.Empty(t, cm["carrival"].Validate())
+			et, err := lib.NewExecutionTuple(nil, nil)
+			require.NoError(t, err)
+			assert.NotContains(t, cm["carrival"].GetDescription(et), "poisson")
+		}},
+	},
+	{`{"carrival": {"executor": "constant-arrival-rate", "rate": 10, "duration": "10m", "preAllocatedVUs": 20, "maxVUs": 30, "arrivalMode": "invalid"}}`, exp{validationError: true}},
 	// ramping-arrival-rate
 	{
 		`{"varrival": {"executor": "ramping-arrival-rate", "startRate": 10, "timeUnit": "30s", "preAllocatedVUs": 20,

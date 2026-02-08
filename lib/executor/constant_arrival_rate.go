@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,8 @@ type ConstantArrivalRateConfig struct {
 	// absolutely hard limit on the number of VUs the executor will use
 	PreAllocatedVUs null.Int `json:"preAllocatedVUs"`
 	MaxVUs          null.Int `json:"maxVUs"`
+
+	ArrivalMode null.String `json:"arrivalMode"`
 }
 
 // NewConstantArrivalRateConfig returns a ConstantArrivalRateConfig with default values
@@ -66,6 +69,14 @@ func (carc ConstantArrivalRateConfig) GetMaxVUs(et *lib.ExecutionTuple) int64 {
 	return et.ScaleInt64(carc.MaxVUs.Int64)
 }
 
+// GetArrivalMode returns the configured arrival mode, defaulting to "constant".
+func (carc ConstantArrivalRateConfig) GetArrivalMode() string {
+	if !carc.ArrivalMode.Valid || carc.ArrivalMode.String == "" {
+		return "constant"
+	}
+	return carc.ArrivalMode.String
+}
+
 // GetDescription returns a human-readable description of the executor options
 func (carc ConstantArrivalRateConfig) GetDescription(et *lib.ExecutionTuple) string {
 	preAllocatedVUs, maxVUs := carc.GetPreAllocatedVUs(et), carc.GetMaxVUs(et)
@@ -83,8 +94,12 @@ func (carc ConstantArrivalRateConfig) GetDescription(et *lib.ExecutionTuple) str
 		arrRatePerSec, _ = getArrivalRatePerSec(arrRate).Float64()
 	}
 
-	return fmt.Sprintf("%.2f iterations/s for %s%s", arrRatePerSec, carc.Duration.Duration,
+	desc := fmt.Sprintf("%.2f iterations/s for %s%s", arrRatePerSec, carc.Duration.Duration,
 		carc.getBaseInfo(maxVUsRange))
+	if carc.GetArrivalMode() == "poisson" {
+		desc += " (poisson arrivals)"
+	}
+	return desc
 }
 
 // Validate makes sure all options are configured and valid
@@ -119,6 +134,14 @@ func (carc *ConstantArrivalRateConfig) Validate() []error {
 		carc.MaxVUs.Int64 = carc.PreAllocatedVUs.Int64
 	} else if carc.MaxVUs.Int64 < carc.PreAllocatedVUs.Int64 {
 		errors = append(errors, fmt.Errorf("maxVUs can't be less than preAllocatedVUs"))
+	}
+
+	if carc.ArrivalMode.Valid && carc.ArrivalMode.String != "" {
+		mode := carc.ArrivalMode.String
+		if mode != "constant" && mode != "poisson" {
+			errors = append(errors, fmt.Errorf(
+				"arrivalMode must be \"constant\" or \"poisson\", got %q", mode))
+		}
 	}
 
 	return errors
@@ -206,6 +229,7 @@ func (car ConstantArrivalRate) Run(parentCtx context.Context, out chan<- metrics
 	car.logger.WithFields(logrus.Fields{
 		"maxVUs": maxVUs, "preAllocatedVUs": preAllocatedVUs, "duration": duration,
 		"tickerPeriod": tickerPeriod, "type": car.config.GetType(),
+		"arrivalMode": car.config.GetArrivalMode(),
 	}).Debug("Starting executor run...")
 
 	activeVUsWg := &sync.WaitGroup{}
@@ -312,57 +336,100 @@ func (car ConstantArrivalRate) Run(parentCtx context.Context, out chan<- metrics
 		activateVU(initVU)
 	}
 
-	start, offsets, _ := car.et.GetStripedOffsets()
-	timer := time.NewTimer(time.Hour * 24)
-	// here the we need the not scaled one
-	notScaledTickerPeriod := getTickerPeriod(
-		big.NewRat(
-			car.config.Rate.Int64,
-			int64(car.config.TimeUnit.TimeDuration()),
-		)).TimeDuration()
-
 	droppedIterationMetric := car.executionState.Test.BuiltinMetrics.DroppedIterations
 	shownWarning := false
 	metricTags := car.getMetricTags(nil)
-	for li, gi := 0, start; ; li, gi = li+1, gi+offsets[li%len(offsets)] {
-		t := notScaledTickerPeriod*time.Duration(gi) - time.Since(startTime)
-		timer.Reset(t)
-		select {
-		case <-timer.C:
-			if vusPool.TryRunIteration() {
-				continue
-			}
 
-			// Since there aren't any free VUs available, consider this iteration
-			// dropped - we aren't going to try to recover it, but
-
-			metrics.PushIfNotDone(parentCtx, out, metrics.Sample{
-				TimeSeries: metrics.TimeSeries{
-					Metric: droppedIterationMetric,
-					Tags:   metricTags,
-				},
-				Time:  time.Now(),
-				Value: 1,
-			})
-
-			// We'll try to start allocating another VU in the background,
-			// non-blockingly, if we have remainingUnplannedVUs...
-			if remainingUnplannedVUs == 0 {
-				if !shownWarning {
-					car.logger.Warningf("Insufficient VUs, reached %d active VUs and cannot initialize more", maxVUs)
-					shownWarning = true
-				}
-				continue
-			}
-
+	if car.config.GetArrivalMode() == "poisson" {
+		timer := time.NewTimer(time.Hour * 24)
+		var nextArrival time.Duration
+		for {
+			nextArrival += time.Duration(rand.ExpFloat64() * float64(tickerPeriod))
+			t := nextArrival - time.Since(startTime)
+			timer.Reset(t)
 			select {
-			case makeUnplannedVUCh <- struct{}{}: // great!
-				remainingUnplannedVUs--
-			default: // we're already allocating a new VU
-			}
+			case <-timer.C:
+				if vusPool.TryRunIteration() {
+					continue
+				}
 
-		case <-regDurationCtx.Done():
-			return nil
+				metrics.PushIfNotDone(parentCtx, out, metrics.Sample{
+					TimeSeries: metrics.TimeSeries{
+						Metric: droppedIterationMetric,
+						Tags:   metricTags,
+					},
+					Time:  time.Now(),
+					Value: 1,
+				})
+
+				if remainingUnplannedVUs == 0 {
+					if !shownWarning {
+						car.logger.Warningf("Insufficient VUs, reached %d active VUs and cannot initialize more", maxVUs)
+						shownWarning = true
+					}
+					continue
+				}
+
+				select {
+				case makeUnplannedVUCh <- struct{}{}: // great!
+					remainingUnplannedVUs--
+				default: // we're already allocating a new VU
+				}
+
+			case <-regDurationCtx.Done():
+				return nil
+			}
+		}
+	} else {
+		start, offsets, _ := car.et.GetStripedOffsets()
+		timer := time.NewTimer(time.Hour * 24)
+		// here the we need the not scaled one
+		notScaledTickerPeriod := getTickerPeriod(
+			big.NewRat(
+				car.config.Rate.Int64,
+				int64(car.config.TimeUnit.TimeDuration()),
+			)).TimeDuration()
+
+		for li, gi := 0, start; ; li, gi = li+1, gi+offsets[li%len(offsets)] {
+			t := notScaledTickerPeriod*time.Duration(gi) - time.Since(startTime)
+			timer.Reset(t)
+			select {
+			case <-timer.C:
+				if vusPool.TryRunIteration() {
+					continue
+				}
+
+				// Since there aren't any free VUs available, consider this iteration
+				// dropped - we aren't going to try to recover it, but
+
+				metrics.PushIfNotDone(parentCtx, out, metrics.Sample{
+					TimeSeries: metrics.TimeSeries{
+						Metric: droppedIterationMetric,
+						Tags:   metricTags,
+					},
+					Time:  time.Now(),
+					Value: 1,
+				})
+
+				// We'll try to start allocating another VU in the background,
+				// non-blockingly, if we have remainingUnplannedVUs...
+				if remainingUnplannedVUs == 0 {
+					if !shownWarning {
+						car.logger.Warningf("Insufficient VUs, reached %d active VUs and cannot initialize more", maxVUs)
+						shownWarning = true
+					}
+					continue
+				}
+
+				select {
+				case makeUnplannedVUCh <- struct{}{}: // great!
+					remainingUnplannedVUs--
+				default: // we're already allocating a new VU
+				}
+
+			case <-regDurationCtx.Done():
+				return nil
+			}
 		}
 	}
 }

@@ -283,6 +283,86 @@ func TestArrivalRateCancel(t *testing.T) {
 	}
 }
 
+func TestConstantArrivalRatePoissonRunCorrectRate(t *testing.T) {
+	t.Parallel()
+
+	var count int64
+	runner := simpleRunner(func(_ context.Context, _ *lib.State) error {
+		atomic.AddInt64(&count, 1)
+		return nil
+	})
+
+	config := getTestConstantArrivalRateConfig()
+	config.ArrivalMode = null.StringFrom("poisson")
+
+	test := setupExecutorTest(t, "", "", lib.Options{}, runner, config)
+	defer test.cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// check that we got around the amount of VU iterations as we would expect
+		var totalCount int64
+
+		i := 5
+		ticker := time.NewTicker(time.Second)
+		for range ticker.C {
+			i--
+			if i == 0 {
+				break
+			}
+			currentCount := atomic.SwapInt64(&count, 0)
+			totalCount += currentCount
+			// Poisson arrivals have higher variance, so use wider tolerance
+			assert.InDelta(t, 50, currentCount, 15)
+		}
+
+		time.Sleep(200 * time.Millisecond) // just in case
+
+		assert.InDelta(t, 250, totalCount+atomic.LoadInt64(&count), 30)
+	}()
+	engineOut := make(chan metrics.SampleContainer, 1000)
+	require.NoError(t, test.executor.Run(test.ctx, engineOut))
+	wg.Wait()
+	require.Empty(t, test.logHook.Drain())
+}
+
+func TestConstantArrivalRatePoissonDroppedIterations(t *testing.T) {
+	t.Parallel()
+	var count int64
+
+	// Use higher rate (100/s) and longer duration (2s) to ensure enough
+	// arrivals to saturate 5 VUs even with Poisson variance
+	config := &ConstantArrivalRateConfig{
+		BaseConfig:      BaseConfig{GracefulStop: types.NullDurationFrom(0 * time.Second)},
+		TimeUnit:        types.NullDurationFrom(time.Second),
+		Rate:            null.IntFrom(100),
+		Duration:        types.NullDurationFrom(2 * time.Second),
+		PreAllocatedVUs: null.IntFrom(5),
+		MaxVUs:          null.IntFrom(5),
+		ArrivalMode:     null.StringFrom("poisson"),
+	}
+
+	runner := simpleRunner(func(ctx context.Context, _ *lib.State) error {
+		atomic.AddInt64(&count, 1)
+		<-ctx.Done()
+		return nil
+	})
+	test := setupExecutorTest(t, "", "", lib.Options{}, runner, config)
+	defer test.cancel()
+
+	engineOut := make(chan metrics.SampleContainer, 1000)
+	require.NoError(t, test.executor.Run(test.ctx, engineOut))
+	logs := test.logHook.Drain()
+	require.Len(t, logs, 1)
+	assert.Contains(t, logs[0].Message, "cannot initialize more")
+	assert.Equal(t, int64(5), count)
+	dropped := sumMetricValues(engineOut, metrics.DroppedIterationsName)
+	// With 100 req/s for 2s and only 5 blocking VUs, many iterations are dropped
+	assert.GreaterOrEqual(t, dropped, float64(10))
+}
+
 func TestConstantArrivalRateDroppedIterations(t *testing.T) {
 	t.Parallel()
 	var count int64
